@@ -1,0 +1,75 @@
+package kz.sakishov.kinopulse.model
+
+enum class AccountRole { VIEWER, STAFF }
+
+data class KinoUser(
+    val id: Long,
+    val name: String,
+    val email: String,
+    val role: AccountRole
+)
+
+data class KinoMovie(
+    val id: Long,
+    val title: String,
+    val genre: String,
+    val durationMinutes: Int,
+    val ageRating: String,
+    val description: String,
+    val posterColor: Int,
+    val posterPath: String
+)
+
+data class KinoSession(
+    val id: Long,
+    val movieId: Long,
+    val movieTitle: String,
+    val cinema: String,
+    val hall: String,
+    val startsAt: Long,
+    val price: Int,
+    val seatCount: Int
+)
+
+data class KinoBooking(
+    val code: String,
+    val viewerName: String,
+    val movieTitle: String,
+    val cinema: String,
+    val hall: String,
+    val startsAt: Long,
+    val seatNames: List<String>,
+    val totalPrice: Int,
+    val checkedIn: Boolean,
+    val paymentMethod: String,
+    val paymentStatus: String,
+    val refundedAt: Long?
+)
+
+data class RefundCandidate(
+    val startsAt: Long,
+    val totalPrice: Int,
+    val checkedIn: Boolean,
+    val paymentStatus: String,
+    val refundedAt: Long?
+)
+
+object TicketPaymentStatus {
+    const val DEMO_PAID = "Оплачено · демо"
+    const val DEMO_REFUNDED = "Возврат оформлен · демо"
+}
+
+sealed class RegistrationResult {
+    data class Created(val user: KinoUser) : RegistrationResult()
+    data class Error(val message: String) : RegistrationResult()
+}
+
+sealed class BookingResult {
+    data class Created(val code: String, val seats: List<String>, val total: Int) : BookingResult()
+    data class Error(val message: String) : BookingResult()
+}
+
+sealed class RefundResult {
+    data class Refunded(val amount: Int, val refundedAt: Long) : RefundResult()
+    data class Error(val message: String) : RefundResult()
+}
