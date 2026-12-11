@@ -66,8 +66,9 @@ Kotlin-приложение для зрителей и сотрудников к
 
 1. Распакуйте архив проекта.
 2. В Android Studio выберите **Open** и укажите папку `KinoPulse`.
-3. Дождитесь завершения Gradle Sync. При первом открытии Android Studio может загрузить Gradle и Android SDK Platform 35.
-4. Нажмите **Run** для запуска на эмуляторе или подключённом Android-телефоне.
+3. Выставть в Android Studio: Settings -> Build-> Gradle JDK: jbr-21
+4. Дождитесь завершения Gradle Sync. При первом открытии Android Studio может загрузить Gradle и Android SDK Platform 35.
+5. Нажмите **Run** для запуска на эмуляторе или подключённом Android-телефоне.
 
 ## Настройка Firebase
 
