@@ -9,6 +9,7 @@ import kz.sakishov.kinopulse.model.KinoMovie
 import kz.sakishov.kinopulse.model.KinoSession
 import kz.sakishov.kinopulse.model.KinoUser
 import kz.sakishov.kinopulse.model.RegistrationResult
+import kz.sakishov.kinopulse.model.TicketType
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -31,7 +32,8 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 password_hash TEXT NOT NULL,
                 password_salt TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('VIEWER','STAFF')),
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                firebase_uid TEXT UNIQUE
             )
         """.trimIndent())
         db.execSQL("""
@@ -56,7 +58,8 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 starts_at INTEGER NOT NULL,
                 price INTEGER NOT NULL CHECK(price >= 0),
                 seat_count INTEGER NOT NULL DEFAULT 48 CHECK(seat_count > 0),
-                is_active INTEGER NOT NULL DEFAULT 1
+                is_active INTEGER NOT NULL DEFAULT 1,
+                firebase_id TEXT
             )
         """.trimIndent())
         db.execSQL("""
@@ -69,10 +72,12 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 checked_in INTEGER NOT NULL DEFAULT 0,
                 payment_method TEXT NOT NULL,
                 payment_status TEXT NOT NULL,
-                refunded_at INTEGER
+                refunded_at INTEGER,
+                ticket_type TEXT NOT NULL DEFAULT 'ADULT'
             )
         """.trimIndent())
         db.execSQL("CREATE INDEX idx_sessions_movie_time ON sessions(movie_id, starts_at)")
+        db.execSQL("CREATE UNIQUE INDEX idx_sessions_firebase_id ON sessions(firebase_id)")
         db.execSQL("CREATE INDEX idx_bookings_user ON bookings(user_id)")
         seedMovies(db)
         seedSessions(db)
@@ -91,6 +96,12 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
             db.execSQL("ALTER TABLE movies ADD COLUMN poster_path TEXT NOT NULL DEFAULT ''")
             updateMovieCatalog(db)
         }
+        if (oldVersion < 5) db.execSQL("ALTER TABLE bookings ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'ADULT'")
+        if (oldVersion < 6) db.execSQL("ALTER TABLE users ADD COLUMN firebase_uid TEXT")
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE sessions ADD COLUMN firebase_id TEXT")
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_firebase_id ON sessions(firebase_id)")
+        }
     }
 
     @Synchronized
@@ -98,14 +109,14 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val email = emailInput.trim().lowercase(Locale.ROOT)
         if (email.isBlank() || password.isEmpty()) return null
         readableDatabase.rawQuery(
-            "SELECT id,name,email,password_hash,password_salt,role FROM users WHERE email = ? LIMIT 1",
+            "SELECT id,name,email,password_hash,password_salt,role,firebase_uid FROM users WHERE email = ? LIMIT 1",
             arrayOf(email)
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
             val salt = cursor.getString(4)
             val expected = cursor.getString(3)
             if (!constantTimeEquals(expected, hashPassword(salt, password))) return null
-            return KinoUser(cursor.getLong(0), cursor.getString(1), cursor.getString(2), AccountRole.valueOf(cursor.getString(5)))
+            return KinoUser(cursor.getLong(0), cursor.getString(1), cursor.getString(2), AccountRole.valueOf(cursor.getString(5)), cursor.getString(6))
         }
     }
 
@@ -132,11 +143,113 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun userById(id: Long): KinoUser? = readableDatabase.rawQuery(
-        "SELECT id,name,email,role FROM users WHERE id = ? LIMIT 1", arrayOf(id.toString())
+        "SELECT id,name,email,role,firebase_uid FROM users WHERE id = ? LIMIT 1", arrayOf(id.toString())
     ).use { cursor ->
         if (!cursor.moveToFirst()) null else KinoUser(
-            cursor.getLong(0), cursor.getString(1), cursor.getString(2), AccountRole.valueOf(cursor.getString(3))
+            cursor.getLong(0), cursor.getString(1), cursor.getString(2), AccountRole.valueOf(cursor.getString(3)), cursor.getString(4)
         )
+    }
+
+    fun userByFirebaseUid(uid: String): KinoUser? = readableDatabase.rawQuery(
+        "SELECT id,name,email,role,firebase_uid FROM users WHERE firebase_uid=? LIMIT 1", arrayOf(uid)
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) null else KinoUser(
+            cursor.getLong(0), cursor.getString(1), cursor.getString(2), AccountRole.valueOf(cursor.getString(3)), cursor.getString(4)
+        )
+    }
+
+    @Synchronized
+    fun upsertFirebaseUser(uid: String, nameInput: String, emailInput: String, role: AccountRole): KinoUser? {
+        val name = nameInput.trim().ifBlank { emailInput.substringBefore('@') }
+        val email = emailInput.trim().lowercase(Locale.ROOT)
+        if (uid.isBlank() || !EMAIL_REGEX.matches(email)) return null
+        val db = writableDatabase
+        val existingId = db.rawQuery(
+            "SELECT id FROM users WHERE firebase_uid=? OR email=? LIMIT 1",
+            arrayOf(uid, email)
+        ).use { if (it.moveToFirst()) it.getLong(0) else null }
+        val values = ContentValues().apply {
+            put("name", name)
+            put("email", email)
+            put("role", role.name)
+            put("firebase_uid", uid)
+        }
+        val id = if (existingId != null) {
+            db.update("users", values, "id=?", arrayOf(existingId.toString()))
+            existingId
+        } else {
+            values.put("password_hash", "")
+            values.put("password_salt", "")
+            values.put("created_at", System.currentTimeMillis())
+            db.insert("users", null, values).takeIf { it != -1L } ?: return null
+        }
+        return KinoUser(id, name, email, role, uid)
+    }
+
+    @Synchronized
+    fun upsertCloudSession(session: KinoSession): Boolean {
+        if (movie(session.movieId) == null || session.id <= 0L || session.price < 0 || session.seatCount <= 0) return false
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put("movie_id", session.movieId)
+            put("cinema", session.cinema)
+            put("hall", session.hall)
+            put("starts_at", session.startsAt)
+            put("price", session.price)
+            put("seat_count", session.seatCount)
+            put("is_active", 1)
+            put("firebase_id", session.firebaseId)
+        }
+        val existingId = session.firebaseId?.let { cloudId ->
+            db.rawQuery("SELECT id FROM sessions WHERE firebase_id=? LIMIT 1", arrayOf(cloudId)).use {
+                if (it.moveToFirst()) it.getLong(0) else null
+            }
+        } ?: if (session.firebaseId?.startsWith("seed_") == true) session.id else null
+        val updated = existingId?.let { db.update("sessions", values, "id=?", arrayOf(it.toString())) } ?: 0
+        if (updated > 0) return true
+        return db.insert("sessions", null, values) != -1L
+    }
+
+    fun sessionIdByFirebaseId(firebaseId: String): Long? = readableDatabase.rawQuery(
+        "SELECT id FROM sessions WHERE firebase_id=? LIMIT 1", arrayOf(firebaseId)
+    ).use { if (it.moveToFirst()) it.getLong(0) else null }
+
+    @Synchronized
+    fun linkSessionToFirebase(localSessionId: Long, firebaseId: String): Boolean = writableDatabase.update(
+        "sessions", ContentValues().apply { put("firebase_id", firebaseId) },
+        "id=?", arrayOf(localSessionId.toString())
+    ) == 1
+
+    @Synchronized
+    fun upsertCloudBooking(
+        code: String,
+        userId: Long,
+        sessionId: Long,
+        seats: List<String>,
+        createdAt: Long,
+        checkedIn: Boolean,
+        paymentMethod: String,
+        paymentStatus: String,
+        refundedAt: Long?,
+        ticketType: TicketType
+    ): Boolean {
+        if (code.isBlank() || seats.isEmpty() || userById(userId) == null || session(sessionId) == null) return false
+        val values = ContentValues().apply {
+            put("user_id", userId)
+            put("session_id", sessionId)
+            put("seats", seats.joinToString(","))
+            put("created_at", createdAt)
+            put("checked_in", if (checkedIn) 1 else 0)
+            put("payment_method", paymentMethod)
+            put("payment_status", paymentStatus)
+            if (refundedAt == null) putNull("refunded_at") else put("refunded_at", refundedAt)
+            put("ticket_type", ticketType.name)
+        }
+        val db = writableDatabase
+        val updated = db.update("bookings", values, "code=?", arrayOf(code))
+        if (updated > 0) return true
+        values.put("code", code)
+        return db.insert("bookings", null, values) != -1L
     }
 
     fun movies(): List<KinoMovie> = readableDatabase.rawQuery(
@@ -155,9 +268,9 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     fun sessions(movieId: Long? = null): List<KinoSession> {
         val sql = if (movieId == null) {
-            "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.is_active=1 ORDER BY s.starts_at"
+            "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count,s.firebase_id FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.is_active=1 ORDER BY s.starts_at"
         } else {
-            "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.is_active=1 AND s.movie_id=? ORDER BY s.starts_at"
+            "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count,s.firebase_id FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.is_active=1 AND s.movie_id=? ORDER BY s.starts_at"
         }
         val args = if (movieId == null) null else arrayOf(movieId.toString())
         return readableDatabase.rawQuery(sql, args).use { cursor ->
@@ -168,13 +281,13 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun session(sessionId: Long): KinoSession? = readableDatabase.rawQuery(
-        "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.id=? LIMIT 1",
+        "SELECT s.id,s.movie_id,m.title,s.cinema,s.hall,s.starts_at,s.price,s.seat_count,s.firebase_id FROM sessions s JOIN movies m ON m.id=s.movie_id WHERE s.id=? LIMIT 1",
         arrayOf(sessionId.toString())
     ).use { cursor -> if (cursor.moveToFirst()) cursor.toSession() else null }
 
     @Synchronized
-    fun addSession(movieId: Long, cinema: String, hall: String, startsAt: Long, price: Int): Boolean {
-        if (movie(movieId) == null || cinema.isBlank() || hall.isBlank() || startsAt <= System.currentTimeMillis() || price < 0) return false
+    fun addSession(movieId: Long, cinema: String, hall: String, startsAt: Long, price: Int): Long? {
+        if (movie(movieId) == null || cinema.isBlank() || hall.isBlank() || startsAt <= System.currentTimeMillis() || price < 0) return null
         val values = ContentValues().apply {
             put("movie_id", movieId)
             put("cinema", cinema.trim())
@@ -184,7 +297,7 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
             put("seat_count", 48)
             put("is_active", 1)
         }
-        return writableDatabase.insert("sessions", null, values) != -1L
+        return writableDatabase.insert("sessions", null, values).takeIf { it != -1L }
     }
 
     fun sessionCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM sessions WHERE is_active=1", null).use {
@@ -293,7 +406,8 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     )
 
     private fun android.database.Cursor.toSession() = KinoSession(
-        getLong(0), getLong(1), getString(2), getString(3), getString(4), getLong(5), getInt(6), getInt(7)
+        getLong(0), getLong(1), getString(2), getString(3), getString(4), getLong(5), getInt(6), getInt(7),
+        if (isNull(8)) null else getString(8)
     )
 
     companion object {
@@ -303,7 +417,7 @@ class KinoDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         const val METHOD_KASPI_DEMO = "Kaspi QR · демо"
         const val METHOD_CARD_DEMO = "Банковская карта · демо"
         private const val DB_NAME = DB_FILE_NAME
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 7
         private val EMAIL_REGEX = Regex("^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$", RegexOption.IGNORE_CASE)
 
         fun formatSessionTime(epochMillis: Long): String = SimpleDateFormat("EEE, d MMM · HH:mm", Locale("ru")).format(Date(epochMillis))

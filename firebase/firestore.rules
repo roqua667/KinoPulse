@@ -1,0 +1,70 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isStaff() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'STAFF';
+    }
+
+    match /users/{uid} {
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.role == 'VIEWER';
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.role == resource.data.role;
+      allow delete: if false;
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isStaff();
+
+      match /seatReservations/{seatId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.seat == seatId
+          && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingCode)).data.viewerUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingCode)).data.sessionId == sessionId;
+        allow delete: if signedIn()
+          && getAfter(/databases/$(database)/documents/bookings/$(resource.data.bookingCode)).data.viewerUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/bookings/$(resource.data.bookingCode)).data.paymentStatus == 'Возврат оформлен · демо';
+        allow update: if false;
+      }
+    }
+
+    match /bookings/{bookingCode} {
+      allow create: if signedIn()
+        && request.resource.data.viewerUid == request.auth.uid
+        && request.resource.data.code == bookingCode
+        && request.resource.data.paymentStatus == 'Оплачено · демо'
+        && request.resource.data.checkedIn == false
+        && request.resource.data.seats is list
+        && request.resource.data.seats.size() > 0
+        && request.resource.data.totalPrice >= 0;
+      allow read: if signedIn() && (resource.data.viewerUid == request.auth.uid || isStaff());
+      allow update: if signedIn() && (
+        (isStaff()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['checkedIn'])
+          && resource.data.paymentStatus == 'Оплачено · демо'
+          && resource.data.checkedIn == false
+          && request.resource.data.checkedIn == true)
+        ||
+        (resource.data.viewerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus', 'refundedAt'])
+          && resource.data.paymentStatus == 'Оплачено · демо'
+          && resource.data.checkedIn == false
+          && request.resource.data.paymentStatus == 'Возврат оформлен · демо'
+          && get(/databases/$(database)/documents/sessions/$(resource.data.sessionId)).data.startsAt > request.time.toMillis())
+      );
+      allow delete: if false;
+    }
+  }
+}

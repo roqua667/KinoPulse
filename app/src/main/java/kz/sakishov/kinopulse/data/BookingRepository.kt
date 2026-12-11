@@ -7,6 +7,7 @@ import kz.sakishov.kinopulse.model.BookingResult
 import kz.sakishov.kinopulse.model.KinoBooking
 import kz.sakishov.kinopulse.model.RefundCandidate
 import kz.sakishov.kinopulse.model.TicketPaymentStatus
+import kz.sakishov.kinopulse.model.TicketType
 import java.util.Locale
 import java.util.UUID
 
@@ -24,7 +25,14 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
     }
 
     @Synchronized
-    fun createBooking(userId: Long, sessionId: Long, requestedSeats: List<String>, paymentMethod: String): BookingResult {
+    fun createBooking(
+        userId: Long,
+        sessionId: Long,
+        requestedSeats: List<String>,
+        paymentMethod: String,
+        ticketType: TicketType = TicketType.ADULT,
+        bookingCode: String? = null
+    ): BookingResult {
         val normalized = requestedSeats.map { it.trim().uppercase(Locale.ROOT) }.distinct().sorted()
         if (normalized.isEmpty()) return BookingResult.Error("Выберите хотя бы одно место")
         if (paymentMethod !in DEMO_PAYMENT_METHODS) return BookingResult.Error("Выберите доступный способ оплаты")
@@ -47,7 +55,7 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
             if (normalized.any(occupied::contains)) return BookingResult.Error("Одно из мест уже занято. Обновите схему зала")
             val userExists = db.rawQuery("SELECT 1 FROM users WHERE id=? LIMIT 1", arrayOf(userId.toString())).use { it.moveToFirst() }
             if (!userExists) return BookingResult.Error("Аккаунт не найден. Войдите снова")
-            val code = "KP-${UUID.randomUUID().toString().take(8).uppercase(Locale.ROOT)}"
+            val code = bookingCode ?: "KP-${UUID.randomUUID().toString().take(8).uppercase(Locale.ROOT)}"
             val values = ContentValues().apply {
                 put("code", code)
                 put("user_id", userId)
@@ -58,10 +66,11 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
                 put("payment_method", paymentMethod)
                 put("payment_status", TicketPaymentStatus.DEMO_PAID)
                 putNull("refunded_at")
+                put("ticket_type", ticketType.name)
             }
             db.insertOrThrow("bookings", null, values)
             db.setTransactionSuccessful()
-            return BookingResult.Created(code, normalized, session.price * normalized.size)
+            return BookingResult.Created(code, normalized, ticketType.priceFor(session.price) * normalized.size, ticketType)
         } catch (_: Exception) {
             return BookingResult.Error("Не удалось оформить бронь. Попробуйте ещё раз")
         } finally {
@@ -98,7 +107,7 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
 
     override fun findRefundCandidate(viewerId: Long, bookingCode: String): RefundCandidate? = database.readableDatabase.rawQuery(
         """
-            SELECT s.starts_at,b.seats,s.price,b.checked_in,b.payment_status,b.refunded_at
+            SELECT s.starts_at,b.seats,s.price,b.checked_in,b.payment_status,b.refunded_at,b.ticket_type
             FROM bookings b JOIN sessions s ON s.id=b.session_id
             WHERE b.user_id=? AND b.code=? LIMIT 1
         """.trimIndent(),
@@ -106,9 +115,10 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
     ).use { cursor ->
         if (!cursor.moveToFirst()) return null
         val seatCount = cursor.getString(1).split(',').count(String::isNotBlank)
+        val ticketType = TicketType.fromStoredValue(cursor.getString(6))
         RefundCandidate(
             startsAt = cursor.getLong(0),
-            totalPrice = cursor.getInt(2) * seatCount,
+            totalPrice = ticketType.priceFor(cursor.getInt(2)) * seatCount,
             checkedIn = cursor.getInt(3) == 1,
             paymentStatus = cursor.getString(4),
             refundedAt = if (cursor.isNull(5)) null else cursor.getLong(5)
@@ -144,7 +154,7 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
     private fun queryBookings(whereAndOrder: String, args: Array<String>?): List<KinoBooking> {
         val sql = """
             SELECT b.code,u.name,m.title,s.cinema,s.hall,s.starts_at,b.seats,s.price,b.checked_in,
-                   b.payment_method,b.payment_status,b.refunded_at
+                   b.payment_method,b.payment_status,b.refunded_at,b.ticket_type
             FROM bookings b
             JOIN users u ON u.id=b.user_id
             JOIN sessions s ON s.id=b.session_id
@@ -155,6 +165,7 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
             buildList {
                 while (cursor.moveToNext()) {
                     val seats = cursor.getString(6).split(',').map(String::trim).filter(String::isNotEmpty)
+                    val ticketType = TicketType.fromStoredValue(cursor.getString(12))
                     add(KinoBooking(
                         code = cursor.getString(0),
                         viewerName = cursor.getString(1),
@@ -163,11 +174,12 @@ class BookingRepository(private val database: KinoDatabase) : RefundRepository {
                         hall = cursor.getString(4),
                         startsAt = cursor.getLong(5),
                         seatNames = seats,
-                        totalPrice = cursor.getInt(7) * seats.size,
+                        totalPrice = ticketType.priceFor(cursor.getInt(7)) * seats.size,
                         checkedIn = cursor.getInt(8) == 1,
                         paymentMethod = cursor.getString(9),
                         paymentStatus = cursor.getString(10),
-                        refundedAt = if (cursor.isNull(11)) null else cursor.getLong(11)
+                        refundedAt = if (cursor.isNull(11)) null else cursor.getLong(11),
+                        ticketType = ticketType
                     ))
                 }
             }

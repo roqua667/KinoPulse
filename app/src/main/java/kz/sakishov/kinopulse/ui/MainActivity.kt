@@ -2,12 +2,15 @@ package kz.sakishov.kinopulse.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Build
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -26,9 +29,11 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.WriterException
 import com.google.zxing.qrcode.QRCodeWriter
 import kz.sakishov.kinopulse.data.BookingRepository
+import kz.sakishov.kinopulse.data.FirebaseGateway
 import kz.sakishov.kinopulse.data.KinoDatabase
 import kz.sakishov.kinopulse.domain.TicketRefundService
 import kz.sakishov.kinopulse.model.*
+import kz.sakishov.kinopulse.notifications.KinoNotifications
 import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -49,22 +54,36 @@ private sealed class AppRoute {
     data object About : AppRoute()
     data class MovieDetails(val movieId: Long) : AppRoute()
     data class SessionSeats(val sessionId: Long) : AppRoute()
-    data class Payment(val sessionId: Long, val seats: List<String>) : AppRoute()
-    data class BookingConfirmed(val code: String, val seats: List<String>, val total: Int, val paymentMethod: String) : AppRoute()
+    data class Payment(val sessionId: Long, val seats: List<String>, val ticketType: TicketType) : AppRoute()
+    data class BookingConfirmed(
+        val code: String,
+        val seats: List<String>,
+        val total: Int,
+        val paymentMethod: String,
+        val ticketType: TicketType
+    ) : AppRoute()
 }
 
 class MainActivity : Activity() {
     private lateinit var database: KinoDatabase
     private lateinit var bookingRepository: BookingRepository
+    private lateinit var firebaseGateway: FirebaseGateway
     private lateinit var refundService: TicketRefundService
     private val preferences by lazy { getSharedPreferences("kinopulse_session", MODE_PRIVATE) }
     private var currentUser: KinoUser? = null
     private var route: AppRoute = AppRoute.Login
     private val routeHistory = mutableListOf<AppRoute>()
     private val selectedSeats = linkedSetOf<String>()
+    private var selectedTicketType = TicketType.ADULT
     private var posterLoader: MoviePosterLoader? = null
     private var bookingSearch = ""
     private var selectedPaymentMethod = KinoDatabase.METHOD_KASPI_DEMO
+    private var lastCloudBookingSyncAt = 0L
+    private var cloudBookingSyncInProgress = false
+    private val cloudSeatSyncInFlight = mutableSetOf<Long>()
+    private val remoteReservedSeats = mutableMapOf<Long, Set<String>>()
+    private var cloudSessionSyncInFlight = false
+    private var pendingNotification: Pair<String, String>? = null
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,6 +93,8 @@ class MainActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         database = KinoDatabase(this)
         bookingRepository = BookingRepository(database)
+        firebaseGateway = FirebaseGateway(applicationContext, database)
+        KinoNotifications.createChannel(this)
         refundService = TicketRefundService(bookingRepository)
         val savedUserId = preferences.getLong(KEY_USER_ID, -1L)
         if (savedUserId > 0L) {
@@ -86,6 +107,12 @@ class MainActivity : Activity() {
             else -> AppRoute.Login
         }
         render()
+        if (currentUser?.firebaseUid != null && firebaseGateway.isConfigured) {
+            ensureNotificationPermission()
+            firebaseGateway.subscribeToCinemaUpdates()
+            firebaseGateway.refreshMessagingToken()
+            syncBookingsFromCloud(force = true)
+        }
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
@@ -142,7 +169,7 @@ class MainActivity : Activity() {
             AppRoute.About -> renderAbout()
             is AppRoute.MovieDetails -> renderMovieDetails(current.movieId)
             is AppRoute.SessionSeats -> renderSessionSeats(current.sessionId)
-            is AppRoute.Payment -> renderPayment(current.sessionId, current.seats)
+            is AppRoute.Payment -> renderPayment(current.sessionId, current.seats, current.ticketType)
             is AppRoute.BookingConfirmed -> renderBookingConfirmed(current)
         }
     }
@@ -157,8 +184,19 @@ class MainActivity : Activity() {
         page.addView(loginEmail, lp(bottom = 12))
         page.addView(loginPassword, lp(bottom = 16))
         page.addView(actionButton("Войти", C.ACCENT) {
-            val user = database.signIn(loginEmail.text.toString(), loginPassword.text.toString())
-            if (user == null) toast("Не удалось войти. Проверьте данные") else enter(user)
+            val email = loginEmail.text.toString().trim()
+            val password = loginPassword.text.toString()
+            if (firebaseGateway.isConfigured && !email.equals(KinoDatabase.DEMO_STAFF_EMAIL, ignoreCase = true)) {
+                firebaseGateway.signIn(email, password) { result -> runOnUiThread {
+                    result.fold(
+                        onSuccess = ::enter,
+                        onFailure = { toast(firebaseError(it)) }
+                    )
+                } }
+            } else {
+                val user = database.signIn(email, password)
+                if (user == null) toast("Не удалось войти. Проверьте данные") else enter(user)
+            }
         }, lp(height = dp(52), bottom = 12))
         page.addView(actionButton("Создать аккаунт зрителя", C.SURFACE_2) { navigate(AppRoute.Register) }, lp(height = dp(50), bottom = 22))
 
@@ -171,7 +209,7 @@ class MainActivity : Activity() {
             if (user == null || user.role != AccountRole.STAFF) toast("Тестовый профиль не найден") else enter(user)
         }, lp(height = dp(48)))
         page.addView(demoCard, lp(bottom = 18))
-        page.addView(label("Тестовый режим · данные сохраняются на устройстве", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 8))
+        page.addView(label(if (firebaseGateway.isConfigured) "Firebase подключён · демо-профиль остаётся локальным" else "Локальный режим · для облака добавьте google-services.json", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 8))
         setContentView(pageRoot(page))
     }
 
@@ -187,9 +225,15 @@ class MainActivity : Activity() {
         page.addView(email, lp(bottom = 12))
         page.addView(password, lp(bottom = 16))
         page.addView(actionButton("Зарегистрироваться", C.ACCENT) {
-            when (val result = database.registerViewer(name.text.toString(), email.text.toString(), password.text.toString())) {
-                is RegistrationResult.Created -> enter(result.user)
-                is RegistrationResult.Error -> toast(result.message)
+            if (firebaseGateway.isConfigured) {
+                firebaseGateway.register(name.text.toString(), email.text.toString(), password.text.toString()) { result -> runOnUiThread {
+                    result.fold(::enter, { toast(firebaseError(it)) })
+                } }
+            } else {
+                when (val result = database.registerViewer(name.text.toString(), email.text.toString(), password.text.toString())) {
+                    is RegistrationResult.Created -> enter(result.user)
+                    is RegistrationResult.Error -> toast(result.message)
+                }
             }
         }, lp(height = dp(52), bottom = 12))
         page.addView(actionButton("У меня уже есть аккаунт", C.SURFACE_2) { goBack() }, lp(height = dp(48)))
@@ -214,6 +258,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderViewerTickets() {
+        syncBookingsFromCloud()
         val (root, page) = scaffold("Мои билеты", "Брони и история посещений", AppRoute.ViewerTickets)
         val user = currentUser ?: return showLogin()
         val bookings = bookingRepository.viewerBookings(user.id)
@@ -293,10 +338,39 @@ class MainActivity : Activity() {
 
     private fun renderSessionSeats(sessionId: Long) {
         val session = database.session(sessionId) ?: return goBackWithToast("Сеанс не найден")
+        val firebaseViewer = firebaseGateway.isConfigured && currentUser?.firebaseUid != null
+        if (firebaseViewer && session.firebaseId == null && !cloudSessionSyncInFlight && !cloudBookingSyncInProgress) {
+            cloudSessionSyncInFlight = true
+            firebaseGateway.syncSessions(currentUser?.role == AccountRole.STAFF) { result -> runOnUiThread {
+                cloudSessionSyncInFlight = false
+                val refreshed = database.session(sessionId)
+                if (result.isSuccess && refreshed?.firebaseId != null && route == AppRoute.SessionSeats(sessionId)) {
+                    renderSessionSeats(sessionId)
+                } else if (result.isFailure) {
+                    toast("Не удалось синхронизировать сеанс: ${firebaseError(result.exceptionOrNull()!!)}")
+                } else if (refreshed?.firebaseId == null && route == AppRoute.SessionSeats(sessionId)) {
+                    toast("Сеансы ещё не опубликованы. Попросите сотрудника войти в Firebase")
+                }
+            } }
+        }
         val movie = database.movie(session.movieId)
         val (root, page) = detailScaffold("Выбор мест")
         page.addView(label(movie?.title ?: session.movieTitle, 22, C.TEXT, true), lp(bottom = 5))
         page.addView(label("${KinoDatabase.formatSessionTime(session.startsAt)} · ${session.cinema} · ${session.hall}", 13, C.MUTED), lp(bottom = 16))
+        if (firebaseViewer && session.firebaseId == null) {
+            page.addView(label("Ожидаем облачную синхронизацию сеанса…", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 12))
+        }
+        page.addView(label("Тип билета", 15, C.TEXT, true), lp(bottom = 8))
+        val ticketTypes = horizontal()
+        TicketType.entries.forEach { type ->
+            ticketTypes.addView(ticketTypeOption(type, session.price, type == selectedTicketType) {
+                selectedTicketType = type
+                renderSessionSeats(session.id)
+            }, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+                if (type != TicketType.ADULT) marginStart = dp(6)
+            })
+        }
+        page.addView(ticketTypes, lp(bottom = 15))
         val screen = label("ЭКРАН", 11, C.MUTED, true, Gravity.CENTER)
         screen.background = rounded(C.SURFACE_3, 10)
         page.addView(screen, lp(height = dp(32), left = 20, right = 20, bottom = 20))
@@ -306,7 +380,17 @@ class MainActivity : Activity() {
         legend.addView(legendItem("Занято", C.DISABLED), lp(left = 14))
         page.addView(legend, lp(bottom = 15))
         val seatWrap = vertical().apply { gravity = Gravity.CENTER }
-        val booked = bookingRepository.bookedSeats(session.id)
+        val booked = bookingRepository.bookedSeats(session.id) + remoteReservedSeats[session.id].orEmpty()
+        if (firebaseGateway.isConfigured && session.firebaseId != null && cloudSeatSyncInFlight.add(session.id)) {
+            firebaseGateway.fetchReservedSeats(session) { result -> runOnUiThread {
+                cloudSeatSyncInFlight.remove(session.id)
+                result.onSuccess {
+                    remoteReservedSeats[session.id] = it
+                    selectedSeats.removeAll(it)
+                }
+                if (route == AppRoute.SessionSeats(session.id)) renderSessionSeats(session.id)
+            } }
+        }
         val rows = (session.seatCount + SEATS_PER_ROW - 1) / SEATS_PER_ROW
         repeat(rows) { rowIndex ->
             val row = horizontal().apply { gravity = Gravity.CENTER }
@@ -326,8 +410,10 @@ class MainActivity : Activity() {
                     seat.setOnClickListener {
                         if (isBooked) toast("Это место уже занято")
                         else {
-                            if (isSelected) selectedSeats.remove(seatName) else selectedSeats.add(seatName)
-                            renderSessionSeats(session.id)
+                            seat.animate().scaleX(0.86f).scaleY(0.86f).setDuration(75).withEndAction {
+                                if (isSelected) selectedSeats.remove(seatName) else selectedSeats.add(seatName)
+                                renderSessionSeats(session.id)
+                            }.start()
                         }
                     }
                     row.addView(seat, LinearLayout.LayoutParams(dp(36), dp(38)).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) })
@@ -336,30 +422,43 @@ class MainActivity : Activity() {
             seatWrap.addView(row)
         }
         page.addView(seatWrap, lp(bottom = 18))
-        val total = session.price * selectedSeats.size
-        val reserve = actionButton(if (selectedSeats.isEmpty()) "Выберите места" else "Перейти к оплате · ${formatMoney(total)} ₸", if (selectedSeats.isEmpty()) C.SURFACE_3 else C.ACCENT) {
-            if (selectedSeats.isEmpty()) {
+        val unitPrice = selectedTicketType.priceFor(session.price)
+        val total = unitPrice * selectedSeats.size
+        val sessionReady = !firebaseViewer || session.firebaseId != null
+        val reserve = actionButton(
+            when {
+                !sessionReady -> "Синхронизация сеанса…"
+                selectedSeats.isEmpty() -> "Выберите места"
+                else -> "Перейти к оплате · ${formatMoney(total)} ₸"
+            },
+            if (selectedSeats.isEmpty() || !sessionReady) C.SURFACE_3 else C.ACCENT
+        ) {
+            if (!sessionReady) {
+                toast("Подождите, пока сеанс синхронизируется с Firebase")
+            } else if (selectedSeats.isEmpty()) {
                 toast("Сначала выберите места")
             } else {
                 selectedPaymentMethod = KinoDatabase.METHOD_KASPI_DEMO
-                navigate(AppRoute.Payment(session.id, selectedSeats.toList().sorted()))
+                navigate(AppRoute.Payment(session.id, selectedSeats.toList().sorted(), selectedTicketType))
             }
         }
+        reserve.isEnabled = sessionReady
+        reserve.alpha = if (sessionReady) 1f else 0.7f
         page.addView(reserve, lp(height = dp(52), bottom = 8))
-        page.addView(label("После выбора мест откроется экран оплаты.", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 8))
+        page.addView(label("Цена за билет: ${formatMoney(unitPrice)} ₸ · После выбора мест откроется экран оплаты.", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 8))
         setContentView(root)
     }
 
-    private fun renderPayment(sessionId: Long, seats: List<String>) {
+    private fun renderPayment(sessionId: Long, seats: List<String>, ticketType: TicketType) {
         val session = database.session(sessionId) ?: return goBackWithToast("Сеанс больше недоступен")
         if (seats.isEmpty()) return goBackWithToast("Сначала выберите места")
         val (root, page) = detailScaffold("Оплата билета")
-        val total = session.price * seats.size
+        val total = ticketType.priceFor(session.price) * seats.size
         page.addView(label("Подтверждение заказа", 24, C.TEXT, true), lp(bottom = 6, top = 5))
         page.addView(label("Проверь детали перед оплатой", 14, C.MUTED), lp(bottom = 16))
         val order = card(C.SURFACE_2, 18)
         order.addView(label(session.movieTitle, 18, C.TEXT, true), lp(bottom = 7))
-        order.addView(label("${KinoDatabase.formatDate(session.startsAt)}\n${session.cinema} · ${session.hall}\nМеста: ${seats.joinToString()}", 13, C.MUTED), lp(bottom = 12))
+        order.addView(label("${KinoDatabase.formatDate(session.startsAt)}\n${session.cinema} · ${session.hall}\nТип: ${ticketType.title}\nМеста: ${seats.joinToString()}", 13, C.MUTED), lp(bottom = 12))
         val totalRow = horizontal()
         totalRow.addView(label("К оплате", 14, C.TEXT, true), LinearLayout.LayoutParams(0, WRAP, 1f))
         totalRow.addView(label("${formatMoney(total)} ₸", 19, C.ACCENT, true))
@@ -369,28 +468,41 @@ class MainActivity : Activity() {
         page.addView(sectionTitle("Способ оплаты", null), lp(bottom = 10))
         paymentOption(page, KinoDatabase.METHOD_KASPI_DEMO, "QR Kaspi · учебная оплата", selectedPaymentMethod == KinoDatabase.METHOD_KASPI_DEMO) {
             selectedPaymentMethod = KinoDatabase.METHOD_KASPI_DEMO
-            renderPayment(sessionId, seats)
+            renderPayment(sessionId, seats, ticketType)
         }
         paymentOption(page, KinoDatabase.METHOD_CARD_DEMO, "Банковская карта · учебная оплата", selectedPaymentMethod == KinoDatabase.METHOD_CARD_DEMO) {
             selectedPaymentMethod = KinoDatabase.METHOD_CARD_DEMO
-            renderPayment(sessionId, seats)
+            renderPayment(sessionId, seats, ticketType)
         }
         page.addView(actionButton("Оплатить ${formatMoney(total)} ₸", C.ACCENT) {
             val user = currentUser
             if (user == null) {
                 showLogin()
             } else {
-                when (val result = bookingRepository.createBooking(user.id, session.id, seats, selectedPaymentMethod)) {
-                    is BookingResult.Created -> {
-                        selectedSeats.clear()
-                        route = AppRoute.BookingConfirmed(result.code, result.seats, result.total, selectedPaymentMethod)
-                        render()
+                if (firebaseGateway.isConfigured && user.firebaseUid != null) {
+                    firebaseGateway.createBooking(user, session, seats, ticketType, selectedPaymentMethod) { cloudResult -> runOnUiThread {
+                        cloudResult.fold(
+                            onSuccess = { code ->
+                                when (val local = bookingRepository.createBooking(user.id, session.id, seats, selectedPaymentMethod, ticketType, code)) {
+                                    is BookingResult.Created -> finishBooking(local, ticketType)
+                                    is BookingResult.Error -> {
+                                        syncBookingsFromCloud(force = true)
+                                        toast("Бронь сохранена в Firebase, обновите список билетов: ${local.message}")
+                                    }
+                                }
+                            },
+                            onFailure = { toast(firebaseError(it)) }
+                        )
+                    } }
+                } else {
+                    when (val result = bookingRepository.createBooking(user.id, session.id, seats, selectedPaymentMethod, ticketType)) {
+                        is BookingResult.Created -> finishBooking(result, ticketType)
+                        is BookingResult.Error -> toast(result.message)
                     }
-                    is BookingResult.Error -> toast(result.message)
                 }
             }
         }, lp(height = dp(52), top = 8, bottom = 12))
-        page.addView(label("Учебный режим: выбор способа и подтверждение оплаты сохраняются в SQLite. Реальные деньги не списываются.", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 10))
+        page.addView(label("Тип: ${ticketType.title} · учебная оплата. Реальные деньги не списываются.", 12, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 10))
         setContentView(root)
     }
 
@@ -421,21 +533,52 @@ class MainActivity : Activity() {
         ticket.addView(label("КОД БРОНИ", 11, C.ACCENT, true), lp(bottom = 8))
         ticket.addView(label(confirmed.code, 28, C.TEXT, true), lp(bottom = 8))
         ticket.addView(label("Места: ${confirmed.seats.joinToString()}", 15, C.TEXT), lp(bottom = 5))
+        ticket.addView(label("Тип билета: ${confirmed.ticketType.title}", 13, C.MUTED), lp(bottom = 5))
         ticket.addView(label("Итого: ${formatMoney(confirmed.total)} ₸", 15, C.TEXT, true), lp(bottom = 5))
         ticket.addView(label("Оплата: ${confirmed.paymentMethod}", 12, C.MUTED), lp(bottom = 4))
         ticket.addView(label("${confirmed.code} · покажи QR или сообщи код", 12, C.MUTED), lp(top = 4))
         page.addView(ticket, lp(bottom = 14))
         page.addView(actionButton("Открыть мои билеты", C.ACCENT) { selectTab(AppRoute.ViewerTickets) }, lp(height = dp(50), bottom = 10))
         page.addView(actionButton("Вернуться к афише", C.SURFACE_2) { selectTab(AppRoute.ViewerHome) }, lp(height = dp(48)))
+        root.alpha = 0f
+        root.translationY = dp(18).toFloat()
         setContentView(root)
+        root.animate().alpha(1f).translationY(0f).setDuration(340).start()
     }
+
+    private fun finishBooking(result: BookingResult.Created, ticketType: TicketType) {
+        selectedSeats.clear()
+        remoteReservedSeats.clear()
+        route = AppRoute.BookingConfirmed(result.code, result.seats, result.total, selectedPaymentMethod, ticketType)
+        routeHistory.clear()
+        render()
+        sendUserNotification("Билет забронирован", "${ticketType.title} · ${result.seats.joinToString()} · код ${result.code}")
+        if (firebaseGateway.isConfigured) syncBookingsFromCloud(force = true)
+    }
+
+    private fun ticketTypeOption(type: TicketType, basePrice: Int, selected: Boolean, onClick: () -> Unit): View =
+        vertical().apply {
+            gravity = Gravity.CENTER
+            background = rounded(if (selected) C.SURFACE_2 else C.SURFACE, 14, if (selected) C.ACCENT else C.BORDER)
+            setPadding(dp(5), dp(10), dp(5), dp(10))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                animate().scaleX(0.96f).scaleY(0.96f).setDuration(65).withEndAction {
+                    animate().scaleX(1f).scaleY(1f).setDuration(65).start()
+                    onClick()
+                }.start()
+            }
+            addView(label(type.title, 11, if (selected) C.ACCENT else C.TEXT, true, Gravity.CENTER))
+            addView(label("${formatMoney(type.priceFor(basePrice))} ₸", 12, C.MUTED, gravity = Gravity.CENTER), lp(top = 4))
+        }
 
     private fun renderStaffHome() {
         val (root, page) = scaffold("Панель кинотеатра", "ТЕСТОВЫЙ РЕЖИМ · ${currentUser?.name ?: "Сотрудник"}", AppRoute.StaffHome)
         val hero = card(C.SURFACE_2, 22)
         hero.addView(label("ДОБРО ПОЖАЛОВАТЬ", 11, C.ACCENT, true), lp(bottom = 7))
         hero.addView(label("Управляй сеансами и проверяй брони", 21, C.TEXT, true), lp(bottom = 8))
-        hero.addView(label("Данные демонстрационного кинотеатра хранятся в локальной базе устройства.", 13, C.MUTED), lp())
+        hero.addView(label(if (currentUser?.firebaseUid != null) "Сеансы и бронирования синхронизируются через Firebase и кэшируются локально." else "Демо-профиль хранит расписание и бронирования в SQLite на этом устройстве.", 13, C.MUTED), lp())
         page.addView(hero, lp(bottom = 17, top = 4))
         val stats = horizontal()
         stats.addView(statCard("${database.sessionCount()}", "сеансов"), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(8) })
@@ -462,6 +605,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderStaffBookings() {
+        syncBookingsFromCloud()
         val (root, page) = scaffold("Бронирования", "Проверка билетов", AppRoute.StaffBookings)
         val search = input("Найти по коду билета", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS)
         search.setText(bookingSearch)
@@ -488,9 +632,23 @@ class MainActivity : Activity() {
                 item.addView(label("${booking.paymentStatus} · вход недоступен", 12, C.MUTED, true), lp())
             } else {
                 item.addView(actionButton("Отметить вход", C.ACCENT) {
-                    if (bookingRepository.markCheckedIn(booking.code)) toast("Вход отмечен: ${booking.code}")
-                    else toast("Билет не оплачен или уже проверен")
-                    renderStaffBookings()
+                    val user = currentUser
+                    if (firebaseGateway.isConfigured && user?.firebaseUid != null) {
+                        firebaseGateway.markCheckedIn(booking.code) { result -> runOnUiThread {
+                            result.fold(
+                                onSuccess = {
+                                    bookingRepository.markCheckedIn(booking.code)
+                                    toast("Вход отмечен: ${booking.code}")
+                                    syncBookingsFromCloud(force = true)
+                                },
+                                onFailure = { toast(firebaseError(it)) }
+                            )
+                        } }
+                    } else {
+                        if (bookingRepository.markCheckedIn(booking.code)) toast("Вход отмечен: ${booking.code}")
+                        else toast("Билет не оплачен или уже проверен")
+                        renderStaffBookings()
+                    }
                 }, lp(height = dp(42)))
             }
             page.addView(item, lp(bottom = 10))
@@ -516,22 +674,33 @@ class MainActivity : Activity() {
         val (root, page) = detailScaffold("О приложении")
         page.addView(brandMark(), lp(width = MATCH, height = dp(72), bottom = 10, top = 8))
         page.addView(label("КиноПульс", 27, C.TEXT, true, Gravity.CENTER), lp(bottom = 6))
-        page.addView(label("Версия 1.3.0 · Android", 13, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 19))
+        page.addView(label("Версия 1.4.2 · Android", 13, C.MUTED, gravity = Gravity.CENTER), lp(bottom = 19))
         val info = card()
         info.addView(label("О ПРОЕКТЕ", 11, C.ACCENT, true), lp(bottom = 8))
         info.addView(label("Приложение для зрителей и сотрудников кинотеатра: афиша, расписание, выбор мест, бронирование и демонстрационный возврат билетов, кинопаспорт и проверка входа.", 14, C.TEXT), lp())
         page.addView(info, lp(bottom = 11))
         val tech = card()
         tech.addView(label("ТЕХНОЛОГИИ", 11, C.ACCENT, true), lp(bottom = 8))
-        listOf("Kotlin · объектно-ориентированная архитектура", "Android SDK · нативные Android Views", "SQLite · локальная база данных", "TMDB · постеры фильмов и кэш изображений", "Repository и Service · работа с бронированиями и возвратом", "ZXing Core · генерация QR-кодов", "Gradle · сборка проекта").forEach {
+        listOf(
+            "Kotlin · объектно-ориентированная архитектура",
+            "Android SDK · нативные Android Views и анимации",
+            "Firebase Authentication · облачные аккаунты и роли",
+            "Cloud Firestore · общие сеансы, брони и атомарная блокировка мест",
+            "Firebase Cloud Messaging · push-уведомления и тема kinopulse_updates",
+            "SQLite · локальный кэш и автономный демо-режим",
+            "ZXing Core · генерация QR-кодов",
+            "Gradle · сборка проекта"
+        ).forEach {
             tech.addView(label("•  $it", 14, C.TEXT), lp(bottom = 6))
         }
         page.addView(tech, lp(bottom = 11))
+        page.addView(label(if (firebaseGateway.isConfigured) "Firebase SDK настроен в проекте${if (currentUser?.firebaseUid != null) " · вход выполнен через Firebase" else " · используется локальный демо-профиль"}" else "Firebase SDK подключён в коде; добавьте app/google-services.json и настройте Authentication, Firestore и FCM в Firebase Console.", 12, if (firebaseGateway.isConfigured) C.GREEN else C.MUTED), lp(bottom = 12))
         page.addView(actionButton("Экспортировать SQLite-базу", C.SURFACE_3) { exportDatabase() }, lp(height = dp(48), bottom = 8))
         page.addView(label("Можно также скопировать файл kinopulse.db через Android Studio → Device Explorer → data/data/kz.sakishov.kinopulse/databases/.", 12, C.MUTED), lp(bottom = 12))
         val authors = card()
-        authors.addView(label("АВТОР", 11, C.ACCENT, true), lp(bottom = 8))
+        authors.addView(label("АВТОРЫ", 11, C.ACCENT, true), lp(bottom = 8))
         authors.addView(label("Сакишов Алдияр Жанибекович", 15, C.TEXT, true), lp(bottom = 3))
+        authors.addView(label("Джомартов Дастан", 15, C.TEXT, true), lp(bottom = 3))
         authors.addView(label("Учебный проект · Satbayev University", 13, C.MUTED), lp())
         page.addView(authors, lp(bottom = 14))
         page.addView(label("Постеры предоставлены TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.", 11, C.MUTED), lp(bottom = 10))
@@ -575,11 +744,30 @@ class MainActivity : Activity() {
                     dateField.error = "Введите будущую дату и время"
                 } else if (price == null || price < 0 || price > 100000) {
                     priceField.error = "Цена должна быть от 0 до 100 000 ₸"
-                } else if (database.addSession(movies[movieSpinner.selectedItemPosition].id, cinemaField.text.toString(), hallField.text.toString(), parsedTime, price)) {
-                    dialog.dismiss()
-                    toast("Сеанс добавлен")
-                    renderStaffSessions()
-                } else toast("Не удалось сохранить сеанс")
+                } else {
+                    val createdId = database.addSession(
+                        movies[movieSpinner.selectedItemPosition].id,
+                        cinemaField.text.toString(),
+                        hallField.text.toString(),
+                        parsedTime,
+                        price
+                    )
+                    if (createdId == null) {
+                        toast("Не удалось сохранить сеанс")
+                    } else {
+                        val addedSession = database.session(createdId)
+                        dialog.dismiss()
+                        if (firebaseGateway.isConfigured && currentUser?.firebaseUid != null && addedSession != null) {
+                            firebaseGateway.publishSession(addedSession) { result -> runOnUiThread {
+                                result.fold(
+                                    onSuccess = { toast("Сеанс добавлен и сохранён в Firebase") },
+                                    onFailure = { toast("Сеанс сохранён на устройстве, Firebase: ${firebaseError(it)}") }
+                                )
+                            } }
+                        } else toast("Сеанс добавлен")
+                        renderStaffSessions()
+                    }
+                }
             }
         }
         dialog.show()
@@ -743,6 +931,7 @@ class MainActivity : Activity() {
         item.addView(top, lp(bottom = 9))
         item.addView(label("${booking.cinema} · ${booking.hall}\n${KinoDatabase.formatDate(booking.startsAt)}", 13, C.MUTED), lp(bottom = 9))
         item.addView(label("Места: ${booking.seatNames.joinToString()}", 13, C.TEXT), lp(bottom = 7))
+        item.addView(label("Тип билета: ${booking.ticketType.title}", 12, C.MUTED), lp(bottom = 5))
         item.addView(label(booking.code, 16, C.ACCENT, true), lp(bottom = 5))
         item.addView(label("${booking.paymentStatus} · ${booking.paymentMethod}", 12, if (refunded) C.MUTED else C.GREEN), lp(bottom = 4))
         item.addView(label("Сумма: ${formatMoney(booking.totalPrice)} ₸", 12, C.MUTED), lp(bottom = 10))
@@ -771,12 +960,26 @@ class MainActivity : Activity() {
             )
             .setNegativeButton("Оставить билет", null)
             .setPositiveButton("Оформить возврат") { _, _ ->
-                when (val result = refundService.refund(user.id, booking.code)) {
-                    is RefundResult.Refunded -> {
-                        toast("Возврат ${formatMoney(result.amount)} ₸ оформлен · демо")
-                        renderViewerTickets()
+                if (firebaseGateway.isConfigured && user.firebaseUid != null) {
+                    firebaseGateway.refundBooking(booking.code) { result -> runOnUiThread {
+                        result.fold(
+                            onSuccess = { amount ->
+                                toast("Возврат ${formatMoney(amount)} ₸ оформлен · демо")
+                                sendUserNotification("Возврат оформлен", "Бронь ${booking.code} · ${formatMoney(amount)} ₸")
+                                syncBookingsFromCloud(force = true)
+                            },
+                            onFailure = { toast(firebaseError(it)) }
+                        )
+                    } }
+                } else {
+                    when (val result = refundService.refund(user.id, booking.code)) {
+                        is RefundResult.Refunded -> {
+                            toast("Возврат ${formatMoney(result.amount)} ₸ оформлен · демо")
+                            sendUserNotification("Возврат оформлен", "Бронь ${booking.code} · ${formatMoney(result.amount)} ₸")
+                            renderViewerTickets()
+                        }
+                        is RefundResult.Error -> toast(result.message)
                     }
-                    is RefundResult.Error -> toast(result.message)
                 }
             }
             .show()
@@ -995,15 +1198,78 @@ class MainActivity : Activity() {
         selectedSeats.clear()
         route = if (user.role == AccountRole.STAFF) AppRoute.StaffHome else AppRoute.ViewerHome
         render()
+        ensureNotificationPermission()
+        if (firebaseGateway.isConfigured && user.firebaseUid != null) {
+            firebaseGateway.subscribeToCinemaUpdates()
+            firebaseGateway.refreshMessagingToken()
+            syncBookingsFromCloud(force = true)
+        }
     }
 
     private fun signOut() {
+        firebaseGateway.signOut()
         preferences.edit().remove(KEY_USER_ID).apply()
         currentUser = null
         routeHistory.clear()
         selectedSeats.clear()
         route = AppRoute.Login
         render()
+    }
+
+    private fun syncBookingsFromCloud(force: Boolean = false, rerender: Boolean = true) {
+        val user = currentUser ?: return
+        if (!firebaseGateway.isConfigured || user.firebaseUid == null || cloudBookingSyncInProgress) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastCloudBookingSyncAt < CLOUD_SYNC_INTERVAL_MS) return
+        lastCloudBookingSyncAt = now
+        cloudBookingSyncInProgress = true
+        firebaseGateway.syncSessions(user.role == AccountRole.STAFF) { sessionsResult -> runOnUiThread {
+            if (sessionsResult.isFailure && force) toast("Firebase: ${firebaseError(sessionsResult.exceptionOrNull()!!)}")
+            firebaseGateway.syncBookings(user.role == AccountRole.STAFF) { bookingsResult -> runOnUiThread {
+                cloudBookingSyncInProgress = false
+                bookingsResult.onFailure { if (force) toast("Брони не синхронизированы: ${firebaseError(it)}") }
+                val currentRoute = route
+                val shouldRefresh = currentRoute == AppRoute.ViewerHome || currentRoute == AppRoute.ViewerTickets ||
+                    currentRoute == AppRoute.StaffBookings || currentRoute == AppRoute.StaffHome ||
+                    (currentRoute is AppRoute.SessionSeats && database.session(currentRoute.sessionId)?.firebaseId != null)
+                if (rerender && bookingsResult.isSuccess && shouldRefresh) render()
+            } }
+        } }
+    }
+
+    private fun sendUserNotification(title: String, message: String) {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pendingNotification = title to message
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_POST_NOTIFICATIONS)
+            return
+        }
+        KinoNotifications.show(this, title, message)
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_POST_NOTIFICATIONS)
+        }
+    }
+
+    @Deprecated("Deprecated by Android in favor of Activity Result APIs; retained for minSdk 24 compatibility")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_POST_NOTIFICATIONS && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            pendingNotification?.let { (title, message) -> KinoNotifications.show(this, title, message) }
+        }
+        if (requestCode == REQUEST_POST_NOTIFICATIONS) pendingNotification = null
+    }
+
+    private fun firebaseError(error: Throwable): String {
+        val text = error.message.orEmpty().lowercase(Locale.ROOT)
+        return when {
+            text.contains("network") || text.contains("unavailable") -> "Нет подключения к интернету"
+            text.contains("password") || text.contains("credential") || text.contains("auth") -> "Не удалось войти. Проверьте email и пароль"
+            text.contains("already in use") || text.contains("already exists") -> "Аккаунт с таким email уже существует"
+            text.contains("permission") -> "Нет доступа к Firebase. Проверьте роль и Firestore Rules"
+            else -> error.localizedMessage ?: "Неизвестная ошибка Firebase"
+        }
     }
 
     private fun showLogin() {
@@ -1069,6 +1335,8 @@ class MainActivity : Activity() {
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val KEY_USER_ID = "logged_in_user_id"
         private const val REQUEST_EXPORT_DATABASE = 7104
+        private const val REQUEST_POST_NOTIFICATIONS = 7105
+        private const val CLOUD_SYNC_INTERVAL_MS = 15_000L
         private const val SEATS_PER_ROW = 6
     }
 }
